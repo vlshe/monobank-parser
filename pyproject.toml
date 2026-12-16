@@ -1,0 +1,113 @@
+[project]
+name = "monobank-parser"
+version = "0.1.0"
+description = "Minimal Monobank account statement parser and CLI for PDF, XLS, and CSV"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "vlshe" }]
+requires-python = ">=3.12"
+keywords = [
+    "monobank",
+    "pdf",
+    "xls",
+    "xlsx",
+    "csv",
+    "statement",
+    "parser",
+    "banking",
+    "finance",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business :: Financial",
+    "Typing :: Typed",
+]
+dependencies = [
+    "openpyxl>=3.1.0",
+    "pymupdf>=1.24.0",
+    "tzdata>=2024.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/vlshe/monobank-parser"
+Repository = "https://github.com/vlshe/monobank-parser"
+Issues = "https://github.com/vlshe/monobank-parser/issues"
+
+[project.scripts]
+monobank-parser = "monobank_parser.cli:main"
+
+[dependency-groups]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "kredobank-parser>=0.2.0",
+]
+dev = [
+    "httpx>=0.28.0",
+    "mypy>=1.15.0",
+    "pytest>=8.3.0",
+    "ruff>=0.11.0",
+    "types-openpyxl>=3.1.5",
+]
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# The sdist tests/ pattern also matches api/tests/.
+exclude = ["/api"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/monobank_parser"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/",
+    "tests/",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-v", "--tb=short"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",
+    "CPY001",
+    "D203",
+    "D213",
+    "ISC001",
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    "TRY003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"api/tests/**/*.py" = ["PLR2004", "S101"]
+"tests/**/*.py" = ["PLR2004", "S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["api", "monobank_parser", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+untyped_calls_exclude = ["pymupdf"]
+show_error_codes = true
