@@ -96,7 +96,7 @@ Or run the container image with a read-only root filesystem:
 
 ```bash
 docker run --rm --read-only --tmpfs /tmp:size=64m -p 127.0.0.1:8000:8000 \
-  ghcr.io/vlshe/monobank-parser-api:0.1.0
+  ghcr.io/vlshe/monobank-parser-api:0.1.1
 ```
 
 Parsing runs in a worker process that writes to a temporary directory under `/tmp`.
