@@ -1,17 +1,20 @@
 """Parse Monobank PDF account statements, including CMS-signed PDFs."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pymupdf
 
 from monobank_parser._common import (
+    EXPECTED_COLUMNS,
     MAX_TRANSACTIONS,
     build_transaction,
     extract_header_currency,
-    is_date_like_cell,
     is_table_header_row,
+    is_transaction_candidate,
     parse_header_summary,
     resolve_dst_folds,
+    resolve_statement_currency,
 )
 from monobank_parser.models import Currency, Statement, Transaction
 
@@ -26,7 +29,6 @@ __all__ = [
 
 _PDF_MAGIC = b"%PDF-"
 _CMS_PREFIX = b"\x30"
-_CMS_SCAN_LIMIT = 4096
 _OID_SIGNED_DATA = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
 _TAG_INTEGER = 0x02
 _TAG_OCTET_STRING = 0x04
@@ -43,7 +45,13 @@ def is_pdf_bytes(raw: bytes | bytearray) -> bool:
     """Return whether bytes represent a plain PDF or a CMS-signed PDF."""
     if raw.startswith(_PDF_MAGIC):
         return True
-    return raw.startswith(_CMS_PREFIX) and _PDF_MAGIC in raw[:_CMS_SCAN_LIMIT]
+    if not raw.startswith(_CMS_PREFIX):
+        return False
+    try:
+        extract_cms_pdf_bytes(bytes(raw))
+    except ValueError:
+        return False
+    return True
 
 
 def _read_tlv_header(data: bytes, offset: int, end: int) -> tuple[int, int, int | None]:
@@ -224,6 +232,8 @@ def _extract_pdf_payload(raw: bytes) -> tuple[list[str], list[list[object]]]:
             finder = doc[page_idx].find_tables()
             for table in finder.tables:
                 extracted = table.extract()
+                if not extracted or max(len(row) for row in extracted) < EXPECTED_COLUMNS:
+                    continue
                 table_rows.extend(list(row) for row in extracted)
                 if len(table_rows) > MAX_TRANSACTIONS + MAX_PDF_PAGES:
                     msg = f"PDF statement exceeds the {MAX_TRANSACTIONS} transaction limit."
@@ -250,16 +260,15 @@ def _detect_table_currency(table_rows: list[list[object]]) -> tuple[bool, Curren
 
 
 def _parse_pdf_row(row: list[object], *, row_idx: int, currency: Currency) -> Transaction | None:
-    """Parse one PDF table row and reject malformed date-like rows."""
-    date_like = len(row) > 0 and is_date_like_cell(row[0])
+    """Parse one PDF table row and reject malformed transaction candidates."""
+    if not is_transaction_candidate(row):
+        return None
     try:
         tx = build_transaction(row, currency=currency)
     except (TypeError, ValueError) as exc:
-        if date_like:
-            msg = f"Failed to parse PDF transaction row {row_idx}."
-            raise ValueError(msg) from exc
-        raise
-    if tx is None and date_like:
+        msg = f"Failed to parse PDF transaction row {row_idx}."
+        raise ValueError(msg) from exc
+    if tx is None:
         msg = f"Failed to parse PDF transaction row {row_idx}."
         raise ValueError(msg)
     return tx
@@ -274,11 +283,17 @@ def parse_statement_pdf_bytes(raw: bytes, *, currency: Currency | None = None) -
         raise ValueError(msg)
 
     summary, header_currency = parse_header_summary(header_lines, fallback_currency=table_currency)
-    resolved_currency: Currency = currency or header_currency or table_currency or "UAH"
+    resolved_currency = resolve_statement_currency(currency, header_currency, table_currency)
+    if summary is not None and summary.currency != resolved_currency:
+        summary = replace(summary, currency=resolved_currency)
 
+    in_table = False
     transactions: list[Transaction] = []
     for row_idx, row in enumerate(table_rows, start=1):
         if is_table_header_row(row):
+            in_table = True
+            continue
+        if not in_table:
             continue
         tx = _parse_pdf_row(row, row_idx=row_idx, currency=resolved_currency)
         if tx is None:

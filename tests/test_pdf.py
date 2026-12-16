@@ -161,11 +161,38 @@ def _wrap_cms_chunked_ber(pdf_bytes: bytes, *, chunk_size: int = 1024) -> bytes:
 
 
 def test_is_pdf_bytes_accepts_plain_and_cms_signed() -> None:
-    """Accept both plain %PDF- headers and CMS/PKCS#7 signed PDF envelopes."""
-    assert is_pdf_bytes(b"%PDF-1.7\n")
-    assert is_pdf_bytes(b"\x30\x83\x03\x01\x0f\x06\t*" + b"\x00" * 64 + b"%PDF-1.7\n")
+    """Accept plain %PDF- headers, DER CMS, and 2-byte chunked BER CMS envelopes."""
+    sample = b"%PDF-1.7\n"
+    der_cms = _wrap_cms_der(sample)
+    ber_2byte = _wrap_cms_chunked_ber(sample, chunk_size=2)
+
+    assert b"%PDF-" not in ber_2byte
+    assert is_pdf_bytes(sample)
+    assert is_pdf_bytes(bytearray(sample))
+    assert is_pdf_bytes(der_cms)
+    assert is_pdf_bytes(bytearray(der_cms))
+    assert is_pdf_bytes(ber_2byte)
+    assert is_pdf_bytes(bytearray(ber_2byte))
+    assert not is_pdf_bytes(b"\x30\x83\x03\x01\x0f\x06\t*" + b"\x00" * 64 + b"%PDF-1.7\n")
     assert not is_pdf_bytes(b"PK\x03\x04")
     assert not is_pdf_bytes(b"")
+
+
+def test_parse_chunked_ber_two_byte_chunks_splitting_pdf_magic(tmp_path: Path) -> None:
+    """Detect and parse a BER CMS envelope whose 2-byte chunks split the %PDF- marker."""
+    pdf_bytes = _build_multipage_pdf()
+    ber_2byte = _wrap_cms_chunked_ber(pdf_bytes, chunk_size=2)
+
+    assert b"%PDF-" not in ber_2byte
+    assert is_pdf_bytes(ber_2byte)
+    assert extract_cms_pdf_bytes(ber_2byte) == pdf_bytes
+
+    pdf_path = tmp_path / "chunked_2byte.pdf"
+    pdf_path.write_bytes(ber_2byte)
+    statement = parse_statement(pdf_path)
+
+    assert len(statement.transactions) == 2
+    assert statement.is_balanced()
 
 
 def test_parse_real_multipage_pdf_plain_der_and_chunked_ber(tmp_path: Path) -> None:
@@ -236,3 +263,104 @@ def test_parse_pdf_rejects_non_pdf_bytes_and_broken_cms() -> None:
 
     with pytest.raises(ValueError, match=r"ASN\.1|CMS"):
         parse_statement_pdf_bytes(b"\x30\x83\x01\x02" + b"\x00" * 20 + b"%PDF-1.7\n")
+
+
+@pytest.mark.parametrize(
+    "bad_timestamp",
+    [
+        "not-a-timestamp",
+        "",
+        "2026-12-14 09:47:37",
+    ],
+)
+def test_parse_pdf_rejects_bad_timestamp_candidate_row(bad_timestamp: str) -> None:
+    """Reject candidate PDF rows with invalid, blank, or ISO timestamps without leaking values."""
+    bad_row = list(_PAGE1_ROW)
+    bad_row[0] = bad_timestamp
+    bad_row[1] = "SECRET MERCHANT"
+    pdf_bytes = _build_multipage_pdf(page1_rows=[_PAGE1_ROW, bad_row])
+
+    with pytest.raises(ValueError, match=r"Failed to parse PDF transaction row \d+\.") as exc_info:
+        parse_statement_pdf_bytes(pdf_bytes)
+
+    message = str(exc_info.value)
+    assert "SECRET MERCHANT" not in message
+    assert "-92.00" not in message
+    if bad_timestamp:
+        assert bad_timestamp not in message
+
+
+def test_parse_pdf_skips_blank_rows_narrow_tables_pre_header_and_keeps_continuation() -> None:
+    """Skip blank rows, narrow tables, and pre-header rows while keeping continuation tables."""
+    doc = pymupdf.open()
+    page1 = doc.new_page(width=842, height=595)
+    header_html = "<br>".join(_HEADER_LINES)
+    page1.insert_htmlbox(
+        pymupdf.Rect(20, 15, 820, 145),
+        f"<div style='font-size:8pt; line-height:1.2;'>{header_html}</div>",
+    )
+
+    for row_idx, (left_text, right_text) in enumerate([("Note", "100.00"), ("Ref", "200.00")]):
+        y0 = 150.0 + row_idx * 22.0
+        y1 = y0 + 22.0
+        for col_idx, text in enumerate((left_text, right_text)):
+            x0 = 20.0 + col_idx * 120.0
+            rect = pymupdf.Rect(x0, y0, x0 + 120.0, y1)
+            page1.draw_rect(rect, color=(0, 0, 0), width=0.8)
+            page1.insert_htmlbox(
+                pymupdf.Rect(x0 + 2, y0 + 2, x0 + 118.0, y1 - 2),
+                f"<div style='font-size:7pt;'>{text}</div>",
+            )
+
+    pre_header_row = ["", "Banner", "", "Metadata", "", "", "", "", "", ""]
+    blank_row = ["", "", "", "", "", "", "", "", "", ""]
+    _draw_grid_table(
+        page1,
+        210.0,
+        [pre_header_row, _TABLE_HEADER, blank_row, _PAGE1_ROW, _TABLE_HEADER],
+    )
+
+    page2_extra_row = [
+        "01.12.2026<br>08:00:00",
+        "DEMO BONUS",
+        "4829",
+        "0.00",
+        "0.00",
+        "UAH",
+        "—",
+        "0.00",
+        "0.00",
+        "1 000.00",
+    ]
+    page2 = doc.new_page(width=842, height=595)
+    _draw_grid_table(page2, 40.0, [_PAGE2_ROW, blank_row, page2_extra_row])
+
+    pdf_bytes = bytes(doc.tobytes())
+    doc.close()
+
+    statement = parse_statement_pdf_bytes(pdf_bytes)
+
+    assert len(statement.transactions) == 3
+    assert statement.is_balanced()
+    assert statement.transactions[0].details == "DEMO MULTILINE SHOP"
+    assert statement.transactions[1].details == "DEMO INCOME"
+    assert statement.transactions[2].details == "DEMO BONUS"
+
+
+def test_parse_pdf_currency_override_conflict_raises() -> None:
+    """Reject a currency override that conflicts with the declared statement currency."""
+    pdf_bytes = _build_multipage_pdf()
+
+    with pytest.raises(ValueError, match="Currency override conflicts with the statement currency"):
+        parse_statement_pdf_bytes(pdf_bytes, currency="EUR")
+
+
+def test_parse_pdf_currency_override_match_keeps_summary_consistent() -> None:
+    """Keep summary.currency and transaction currencies consistent when override matches."""
+    pdf_bytes = _build_multipage_pdf()
+
+    statement = parse_statement_pdf_bytes(pdf_bytes, currency="UAH")
+
+    assert statement.summary is not None
+    assert statement.summary.currency == "UAH"
+    assert all(tx.currency == "UAH" for tx in statement.transactions)

@@ -1,6 +1,6 @@
 [project]
 name = "monobank-parser"
-version = "0.1.0"
+version = "0.1.1"
 description = "Minimal Monobank account statement parser and CLI for PDF, XLS, and CSV"
 readme = "README.md"
 license = "MIT"

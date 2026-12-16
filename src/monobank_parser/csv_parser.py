@@ -10,8 +10,15 @@ from monobank_parser._common import (
     extract_header_currency,
     is_table_header_row,
     resolve_dst_folds,
+    resolve_statement_currency,
 )
-from monobank_parser.models import Currency, Statement, StatementSummary, Transaction
+from monobank_parser.models import (
+    Currency,
+    Statement,
+    StatementSummary,
+    Transaction,
+    is_oldest_first,
+)
 
 __all__ = ["parse_csv", "parse_statement_csv", "parse_statement_csv_text"]
 
@@ -24,7 +31,7 @@ def _build_csv_summary(
         return None
     period_start = min(tx.date for tx in transactions)
     period_end = max(tx.date for tx in transactions)
-    if transactions[0].operation_at < transactions[-1].operation_at:
+    if is_oldest_first(transactions):
         oldest = transactions[0]
         newest = transactions[-1]
     else:
@@ -60,7 +67,7 @@ def parse_statement_csv_text(text: str, *, currency: Currency | None = None) -> 
         raise ValueError(msg)
 
     detected_currency = extract_header_currency(header_row)
-    resolved_currency: Currency = currency or detected_currency or "UAH"
+    resolved_currency: Currency = resolve_statement_currency(currency, detected_currency)
 
     transactions: list[Transaction] = []
     for current_row_num, row in enumerate(reader, start=header_row_num + 1):

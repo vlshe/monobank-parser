@@ -1,5 +1,6 @@
 """Parse Monobank XLS and XLSX account statements."""
 
+import dataclasses
 import warnings
 from io import BytesIO
 from pathlib import Path
@@ -11,13 +12,14 @@ from monobank_parser._common import (
     MAX_TRANSACTIONS,
     build_transaction,
     extract_header_currency,
-    is_date_like_cell,
     is_table_header_row,
+    is_transaction_candidate,
     normalize_text,
     parse_header_summary,
     resolve_dst_folds,
+    resolve_statement_currency,
 )
-from monobank_parser.models import Currency, Statement, Transaction
+from monobank_parser.models import Currency, Statement, StatementSummary, Transaction
 
 __all__ = [
     "MAX_UNCOMPRESSED_XLS_BYTES",
@@ -56,23 +58,37 @@ def _validate_ooxml_zip(raw: bytes) -> None:
 def _parse_xls_row(
     row: tuple[object, ...], *, row_idx: int, currency: Currency
 ) -> Transaction | None:
-    """Parse one workbook row after the header and reject malformed date-like rows."""
+    """Parse one workbook row after the header and reject malformed transaction rows."""
     if not any(cell is not None and str(cell).strip() for cell in row):
         return None
     if is_table_header_row(row):
         return None
-    date_like = len(row) > 0 and is_date_like_cell(row[0])
+    if not is_transaction_candidate(row):
+        return None
     try:
         tx = build_transaction(row, currency=currency)
     except (TypeError, ValueError) as exc:
-        if date_like:
-            msg = f"Failed to parse workbook transaction row {row_idx}."
-            raise ValueError(msg) from exc
-        raise
-    if tx is None and date_like:
+        msg = f"Failed to parse workbook transaction row {row_idx}."
+        raise ValueError(msg) from exc
+    if tx is None:
         msg = f"Failed to parse workbook transaction row {row_idx}."
         raise ValueError(msg)
     return tx
+
+
+def _resolve_header_and_currency(
+    header_lines: list[str],
+    header_row: tuple[object, ...],
+    *,
+    currency: Currency | None,
+) -> tuple[StatementSummary | None, Currency]:
+    """Parse statement header metadata and resolve the card currency."""
+    table_currency = extract_header_currency(header_row)
+    summary, header_currency = parse_header_summary(header_lines, fallback_currency=table_currency)
+    resolved_currency = resolve_statement_currency(currency, header_currency, table_currency)
+    if summary is not None and summary.currency != resolved_currency:
+        summary = dataclasses.replace(summary, currency=resolved_currency)
+    return summary, resolved_currency
 
 
 def parse_statement_xls_bytes(raw: bytes, *, currency: Currency | None = None) -> Statement:
@@ -102,11 +118,9 @@ def parse_statement_xls_bytes(raw: bytes, *, currency: Currency | None = None) -
             if not seen_header:
                 if is_table_header_row(row):
                     seen_header = True
-                    table_currency = extract_header_currency(row)
-                    summary, header_currency = parse_header_summary(
-                        header_lines, fallback_currency=table_currency
+                    summary, resolved_currency = _resolve_header_and_currency(
+                        header_lines, row, currency=currency
                     )
-                    resolved_currency = currency or header_currency or table_currency or "UAH"
                     continue
                 joined = " ".join(part for cell in row if (part := normalize_text(cell)))
                 if joined:

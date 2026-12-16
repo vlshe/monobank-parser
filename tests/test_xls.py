@@ -20,6 +20,7 @@ def _build_monobank_xls(
     closing_balance: str = "1 408.00 UAH",
     header_currency: str = "UAH",
     first_row: list[object] | None = None,
+    extra_rows: list[list[object]] | None = None,
 ) -> bytes:
     """Build a synthetic OOXML workbook matching Monobank's .xls layout."""
     wb = Workbook()
@@ -33,20 +34,19 @@ def _build_monobank_xls(
     ws.append([f"Баланс на кінець періоду: {closing_balance}"])
     ws.append([])
     # Include NFD combining diaeresis (ї) as emitted by Monobank.
-    ws.append(
-        [
-            "Дата i час операціі\u0308",
-            "Деталі операціі\u0308",
-            "MCC",
-            f"Сума в валюті картки ({header_currency})",
-            "Сума в валюті операціі\u0308",
-            "Валюта",
-            "Курс",
-            f"Сума комісій ({header_currency})",
-            f"Сума кешбеку ({header_currency})",
-            "Залишок після операції",
-        ]
-    )
+    header_row: list[object] = [
+        "Дата i час операціі\u0308",
+        "Деталі операціі\u0308",
+        "MCC",
+        f"Сума в валюті картки ({header_currency})",
+        "Сума в валюті операціі\u0308",
+        "Валюта",
+        "Курс",
+        f"Сума комісій ({header_currency})",
+        f"Сума кешбеку ({header_currency})",
+        "Залишок після операції",
+    ]
+    ws.append(header_row)
     ws.append(
         first_row
         if first_row is not None
@@ -63,6 +63,9 @@ def _build_monobank_xls(
             1408.0,
         ]
     )
+    if extra_rows is not None:
+        for row in extra_rows:
+            ws.append(row)
     ws.append(
         ["02.12.2026 10:00:00", "DEMO INCOME", "4829", 500.0, 500.0, "UAH", "—", "—", "—", 1500.0]
     )
@@ -143,3 +146,82 @@ def test_rejects_legacy_ole2_xls() -> None:
     """Reject legacy binary OLE2 .xls files with a clear error."""
     with pytest.raises(ValueError, match=r"Legacy binary \.xls"):
         parse_statement_xls_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1legacy")
+
+
+@pytest.mark.parametrize(
+    "bad_timestamp",
+    [
+        "not-a-date",
+        "2026-12-14T09:47:37",
+        46370.4080671296,
+        "",
+        None,
+    ],
+)
+def test_parse_xls_rejects_candidate_row_with_bad_timestamp(bad_timestamp: object) -> None:
+    """Reject candidate transaction rows that have an invalid or missing timestamp."""
+    bad_row: list[object] = [
+        bad_timestamp,
+        "SECRET MERCHANT",
+        5411,
+        -92.0,
+        -92.0,
+        "UAH",
+        "—",
+        "—",
+        0.69,
+        1408.0,
+    ]
+    with pytest.raises(ValueError, match=r"Failed to parse workbook transaction row 10\.") as exc:
+        parse_statement_xls_bytes(_build_monobank_xls(first_row=bad_row))
+
+    message = str(exc.value)
+    assert "SECRET MERCHANT" not in message
+    assert "-92" not in message
+    if bad_timestamp is not None and str(bad_timestamp):
+        assert str(bad_timestamp) not in message
+
+
+def test_parse_xls_skips_blank_rows_and_repeated_headers() -> None:
+    """Skip blank rows and repeated table headers between valid transactions."""
+    repeated_header: list[object] = [
+        "Дата i час операціі\u0308",
+        "Деталі операціі\u0308",
+        "MCC",
+        "Сума в валюті картки (UAH)",
+        "Сума в валюті операціі\u0308",
+        "Валюта",
+        "Курс",
+        "Сума комісій (UAH)",
+        "Сума кешбеку (UAH)",
+        "Залишок після операції",
+    ]
+    raw = _build_monobank_xls(
+        extra_rows=[
+            [],
+            [None, "", "   "],
+            repeated_header,
+            ["Примітка: тестовий підвал"],
+        ]
+    )
+
+    statement = parse_statement_xls_bytes(raw)
+
+    assert len(statement.transactions) == 2
+    assert statement.is_balanced()
+
+
+def test_parse_xls_rejects_conflicting_currency_override() -> None:
+    """Raise ValueError when the currency override conflicts with the statement currency."""
+    with pytest.raises(ValueError, match="Currency override conflicts with the statement currency"):
+        parse_statement_xls_bytes(_build_monobank_xls(), currency="EUR")
+
+
+def test_parse_xls_matching_currency_override_keeps_summary_in_sync() -> None:
+    """Keep summary.currency equal to transaction currency when the override matches."""
+    statement = parse_statement_xls_bytes(_build_monobank_xls(), currency="UAH")
+
+    assert statement.summary is not None
+    assert statement.summary.currency == "UAH"
+    assert all(tx.currency == "UAH" for tx in statement.transactions)
+    assert statement.is_balanced()

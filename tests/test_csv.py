@@ -247,3 +247,126 @@ def test_is_balanced_oldest_first_missing_middle_balance_and_anchors() -> None:
     assert not Statement(
         transactions=(t1, t2_missing_bal, t3), summary=bad_anchor_summary
     ).is_balanced()
+
+
+def test_parse_csv_repeated_dst_hour_newest_first() -> None:
+    """Derive correct opening and closing balances for a newest-first repeated DST hour CSV."""
+    repeated_hour_csv = (
+        CSV_HEADER
+        + '"26.10.2025 03:30:00",SECOND 0330,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+        + '"26.10.2025 03:45:00",FIRST 0345,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+    )
+    statement = parse_statement_csv_text(repeated_hour_csv)
+
+    assert statement.transactions[0].operation_at.isoformat() == "2025-10-26T03:30:00+02:00"
+    assert statement.transactions[1].operation_at.isoformat() == "2025-10-26T03:45:00+03:00"
+    assert statement.summary is not None
+    assert statement.summary.opening_balance == 10000
+    assert statement.summary.closing_balance == 8000
+    assert statement.is_balanced()
+
+
+def test_parse_csv_repeated_dst_hour_oldest_first() -> None:
+    """Derive correct opening and closing balances for an oldest-first repeated DST hour CSV."""
+    repeated_hour_csv = (
+        CSV_HEADER
+        + '"26.10.2025 02:40:00",BEFORE 1,5411,-10.0,-10.0,UAH,—,—,—,110.00\n'
+        + '"26.10.2025 02:50:00",BEFORE 2,5411,-10.0,-10.0,UAH,—,—,—,100.00\n'
+        + '"26.10.2025 03:45:00",FIRST 0345,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+        + '"26.10.2025 03:30:00",SECOND 0330,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+    )
+    statement = parse_statement_csv_text(repeated_hour_csv)
+
+    assert statement.transactions[2].operation_at.isoformat() == "2025-10-26T03:45:00+03:00"
+    assert statement.transactions[3].operation_at.isoformat() == "2025-10-26T03:30:00+02:00"
+    assert statement.summary is not None
+    assert statement.summary.opening_balance == 12000
+    assert statement.summary.closing_balance == 8000
+    assert statement.is_balanced()
+
+
+def test_parse_csv_equal_timestamps_oldest_and_newest_first() -> None:
+    """Infer order from running balances when all CSV rows share one timestamp."""
+    oldest_first_csv = (
+        CSV_HEADER
+        + '"14.12.2026 09:47:37",FIRST,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+        + '"14.12.2026 09:47:37",SECOND,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+    )
+    oldest_first = parse_statement_csv_text(oldest_first_csv)
+
+    assert oldest_first.summary is not None
+    assert oldest_first.summary.opening_balance == 10000
+    assert oldest_first.summary.closing_balance == 8000
+    assert oldest_first.is_balanced()
+
+    newest_first_csv = (
+        CSV_HEADER
+        + '"14.12.2026 09:47:37",SECOND,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+        + '"14.12.2026 09:47:37",FIRST,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+    )
+    newest_first = parse_statement_csv_text(newest_first_csv)
+
+    assert newest_first.summary is not None
+    assert newest_first.summary.opening_balance == 10000
+    assert newest_first.summary.closing_balance == 8000
+    assert newest_first.is_balanced()
+
+
+def test_parse_csv_with_all_dash_balances_is_not_balanced() -> None:
+    """Parse a CSV with dash placeholders in every balance cell and mark it unbalanced."""
+    dash_balance_csv = (
+        CSV_HEADER
+        + '"14.12.2026 09:47:37",DEMO RIDE,4121,-92.0,-92.0,UAH,—,—,0.69,-\n'
+        + '"01.12.2026 08:00:00",DEMO DEPOSIT,4829,1000.0,1000.0,UAH,—,—,—,-\n'
+    )
+    statement = parse_statement_csv_text(dash_balance_csv)
+
+    assert len(statement.transactions) == 2
+    assert all(tx.balance is None for tx in statement.transactions)
+    assert statement.summary is not None
+    assert statement.summary.opening_balance is None
+    assert statement.summary.closing_balance is None
+    assert not statement.is_balanced()
+
+
+def test_parse_csv_conflicting_currency_override_raises() -> None:
+    """Reject a currency override that conflicts with the CSV header currency."""
+    with pytest.raises(ValueError, match="conflicts"):
+        parse_statement_csv_text(SAMPLE_CSV, currency="USD")
+    statement = parse_statement_csv_text(SAMPLE_CSV, currency="UAH")
+    assert statement.summary is not None
+    assert statement.summary.currency == "UAH"
+
+
+def test_parse_csv_repeated_hour_only_oldest_first_is_balanced() -> None:
+    """Choose fold direction from running balances when every row is in the repeated hour."""
+    csv_text = (
+        CSV_HEADER
+        + '"26.10.2025 03:30:00",FIRST,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+        + '"26.10.2025 03:45:00",SECOND,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+    )
+    statement = parse_statement_csv_text(csv_text)
+
+    assert [tx.operation_at.isoformat() for tx in statement.transactions] == [
+        "2025-10-26T03:30:00+03:00",
+        "2025-10-26T03:45:00+03:00",
+    ]
+    assert statement.summary is not None
+    assert statement.summary.opening_balance == 10000
+    assert statement.summary.closing_balance == 8000
+    assert statement.is_balanced()
+
+
+def test_parse_csv_repeated_hour_only_newest_first_is_balanced() -> None:
+    """Keep newest-first verification for repeated-hour-only rows."""
+    csv_text = (
+        CSV_HEADER
+        + '"26.10.2025 03:45:00",SECOND,5411,-10.0,-10.0,UAH,—,—,—,80.00\n'
+        + '"26.10.2025 03:30:00",FIRST,5411,-10.0,-10.0,UAH,—,—,—,90.00\n'
+    )
+    statement = parse_statement_csv_text(csv_text)
+
+    assert statement.summary is not None
+    assert statement.summary.opening_balance == 10000
+    assert statement.summary.closing_balance == 8000
+    assert statement.is_balanced()

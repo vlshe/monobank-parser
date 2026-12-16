@@ -11,7 +11,12 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import cast
 from zoneinfo import ZoneInfo
 
-from monobank_parser.models import Currency, StatementSummary, Transaction
+from monobank_parser.models import (
+    Currency,
+    StatementSummary,
+    Transaction,
+    balance_order_is_oldest_first,
+)
 
 __all__ = [
     "CURRENCIES",
@@ -25,12 +30,14 @@ __all__ = [
     "extract_header_currency",
     "is_date_like_cell",
     "is_table_header_row",
+    "is_transaction_candidate",
     "normalize_text",
     "parse_currency",
     "parse_date",
     "parse_header_summary",
     "parse_operation_at",
     "resolve_dst_folds",
+    "resolve_statement_currency",
 ]
 
 logger = logging.getLogger(__name__)
@@ -169,6 +176,28 @@ def is_date_like_cell(value: object) -> bool:
     return _RE_DATE.search(normalize_text(value)) is not None
 
 
+def is_transaction_candidate(cells: Sequence[object]) -> bool:
+    """Return whether a row looks like a transaction: it has a date or a card amount."""
+    if cells and is_date_like_cell(cells[0]):
+        return True
+    if len(cells) < EXPECTED_COLUMNS:
+        return False
+    return normalize_text(cells[3]) not in _DASH_VALUES
+
+
+def resolve_statement_currency(override: Currency | None, *declared: Currency | None) -> Currency:
+    """Return the statement currency, rejecting an override that conflicts with declared ones."""
+    if override is not None and any(code is not None and code != override for code in declared):
+        msg = "Currency override conflicts with the statement currency."
+        raise ValueError(msg)
+    if override is not None:
+        return override
+    for code in declared:
+        if code is not None:
+            return code
+    return "UAH"
+
+
 def parse_date(value: str | date | datetime) -> date | None:
     """Return the calendar date from a date, datetime, or DD.MM.YYYY string."""
     if isinstance(value, datetime):
@@ -227,14 +256,9 @@ def parse_operation_at(value: object, *, fold: int = 0) -> datetime | None:
     return _validate_kyiv_local_time(candidate)
 
 
-def _is_monotonic(values: Sequence[datetime], *, oldest_first: bool) -> bool:
-    """Return whether a sequence of UTC timestamps is monotonic in the target order."""
-    for idx in range(len(values) - 1):
-        if oldest_first and values[idx] > values[idx + 1]:
-            return False
-        if not oldest_first and values[idx] < values[idx + 1]:
-            return False
-    return True
+def _in_order(first: datetime, second: datetime, *, oldest_first: bool) -> bool:
+    """Return whether two UTC timestamps are in the target order."""
+    return first <= second if oldest_first else first >= second
 
 
 def _resolve_ambiguous_run(
@@ -246,20 +270,42 @@ def _resolve_ambiguous_run(
 ) -> list[Transaction]:
     """Assign DST folds across one contiguous ambiguous run to preserve monotonic order."""
     run_len = len(run)
-    # Prefer all fold=0 (split=0 for newest-first, split=run_len for oldest-first) when valid.
+    prefix_fold, suffix_fold = (0, 1) if oldest_first else (1, 0)
+    prefix_utc = [tx.operation_at.replace(fold=prefix_fold).astimezone(UTC) for tx in run]
+    suffix_utc = [tx.operation_at.replace(fold=suffix_fold).astimezone(UTC) for tx in run]
+
+    def ordered(first: datetime | None, second: datetime | None) -> bool:
+        return (
+            first is None or second is None or _in_order(first, second, oldest_first=oldest_first)
+        )
+
+    prefix_ok = [True] * (run_len + 1)
+    for split in range(1, run_len + 1):
+        previous = left_utc if split == 1 else prefix_utc[split - 2]
+        prefix_ok[split] = prefix_ok[split - 1] and ordered(previous, prefix_utc[split - 1])
+
+    suffix_ok = [True] * (run_len + 1)
+    for split in range(run_len - 1, -1, -1):
+        following = right_utc if split == run_len - 1 else suffix_utc[split + 1]
+        suffix_ok[split] = suffix_ok[split + 1] and ordered(suffix_utc[split], following)
+
     splits = range(run_len + 1) if not oldest_first else range(run_len, -1, -1)
     for split in splits:
-        candidates: list[datetime] = []
-        for idx, tx in enumerate(run):
-            fold = (0 if idx < split else 1) if oldest_first else (1 if idx < split else 0)
-            candidates.append(tx.operation_at.replace(fold=fold))
-        bounded = [
-            *([] if left_utc is None else [left_utc]),
-            *(dt.astimezone(UTC) for dt in candidates),
-            *([] if right_utc is None else [right_utc]),
+        if not (prefix_ok[split] and suffix_ok[split]):
+            continue
+        before = left_utc if split == 0 else prefix_utc[split - 1]
+        after = right_utc if split == run_len else suffix_utc[split]
+        if not ordered(before, after):
+            continue
+        return [
+            replace(
+                tx,
+                operation_at=tx.operation_at.replace(
+                    fold=prefix_fold if idx < split else suffix_fold
+                ),
+            )
+            for idx, tx in enumerate(run)
         ]
-        if _is_monotonic(bounded, oldest_first=oldest_first):
-            return [replace(tx, operation_at=dt) for tx, dt in zip(run, candidates, strict=True)]
     return list(run)
 
 
@@ -276,9 +322,10 @@ def resolve_dst_folds(transactions: Sequence[Transaction]) -> tuple[Transaction,
         for tx in transactions
         if not _is_ambiguous_kyiv_time(tx.operation_at)
     ]
-    oldest_first = (
-        len(non_ambiguous) >= 2 and non_ambiguous[0] < non_ambiguous[-1]  # noqa: PLR2004
-    )
+    if non_ambiguous and non_ambiguous[0] != non_ambiguous[-1]:
+        oldest_first = non_ambiguous[0] < non_ambiguous[-1]
+    else:
+        oldest_first = balance_order_is_oldest_first(transactions) is True
 
     resolved = list(transactions)
     idx = 0
