@@ -306,19 +306,6 @@ wheels = [
 ]
 
 [[package]]
-name = "kredobank-parser"
-version = "0.2.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "openpyxl" },
-    { name = "pymupdf" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/63/b14e7827f43b7fff6b85b5d75cb65f3f8c271d88ddddee3968658d566bf3/kredobank_parser-0.2.0.tar.gz", hash = "sha256:f5327bb7d4e1f822ba19f90aa6c095ac70b36ab572e53cb630aed0f0c3c63f33", size = 30739, upload-time = "2026-12-13T16:05:09.877Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/1f/ba285f5484c70f00b971e3a70fdf28fd8eadebded8616b4a954ae1dac02e/kredobank_parser-0.2.0-py3-none-any.whl", hash = "sha256:da28a8a371bcfcb89693ad71450fafae3a396587e23632d84b41395307334afc", size = 20619, upload-time = "2026-12-13T16:05:08.758Z" },
-]
-
-[[package]]
 name = "librt"
 version = "0.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -435,7 +422,6 @@ dependencies = [
 [package.dev-dependencies]
 api = [
     { name = "fastapi" },
-    { name = "kredobank-parser" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 dev = [
@@ -456,7 +442,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 api = [
     { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "kredobank-parser", specifier = ">=0.2.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34.0" },
 ]
 dev = [
