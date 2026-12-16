@@ -1,6 +1,11 @@
-FROM python:3.13-slim AS build
+ARG PYTHON_IMAGE=mirror.gcr.io/library/python:3.13-slim
+ARG UV_IMAGE=mirror.gcr.io/astral/uv:0.13.13
 
-COPY --from=astral/uv:0.13.13 /uv /usr/local/bin/uv
+FROM ${UV_IMAGE} AS uv
+
+FROM ${PYTHON_IMAGE} AS build
+
+COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 
 WORKDIR /app
@@ -8,7 +13,7 @@ COPY pyproject.toml uv.lock README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src/ ./src/
 RUN uv sync --locked --no-dev --group api --no-editable
 
-FROM python:3.13-slim
+FROM ${PYTHON_IMAGE}
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
