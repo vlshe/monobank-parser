@@ -6,9 +6,19 @@ on:
     paths:
       - pyproject.toml
   workflow_dispatch:
+    inputs:
+      repair_run_id:
+        description: Successful PyPI publication run ID. Leave empty to publish.
+        required: false
+        type: string
+      release_notes:
+        description: Enter approved notes for a manual release.
+        required: false
+        type: string
 
 concurrency:
   group: publish
+  queue: max
   cancel-in-progress: false
 
 permissions:
@@ -16,6 +26,7 @@ permissions:
 
 jobs:
   check-version:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.repair_run_id == '' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -24,6 +35,17 @@ jobs:
       should_release: ${{ steps.version.outputs.should_release }}
 
     steps:
+      - name: Validate release notes
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          if [[ -z "$RELEASE_NOTES" ]]; then
+            echo "Release notes are required for manual publication" >&2
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -111,6 +133,119 @@ jobs:
       - name: Publish to PyPI
         run: uv publish
 
+  publish-image:
+    needs: [check-version, publish-pypi]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/api-image.yml
+    with:
+      source_sha: ${{ github.sha }}
+      release_version: ${{ needs.check-version.outputs.version }}
+
+  prepare-image-repair:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.repair_run_id != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.publication.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Verify the successful PyPI publication
+        id: publication
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPAIR_RUN_ID: ${{ inputs.repair_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "Image repair must run from main" >&2
+            exit 1
+          fi
+          if [[ ! "${REPAIR_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The publication run ID must be a positive integer" >&2
+            exit 1
+          fi
+
+          workflow_id="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/publish.yml" |
+              python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])'
+          )"
+          release_sha="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REPAIR_RUN_ID}" |
+              python3 -c '
+          import json
+          import re
+          import sys
+
+          run = json.load(sys.stdin)
+          sha = run.get("head_sha")
+          repository_id = (run.get("repository") or {}).get("id")
+          head_repository_id = (run.get("head_repository") or {}).get("id")
+          if (
+              str(run.get("workflow_id")) != sys.argv[1]
+              or run.get("status") != "completed"
+              or run.get("event") not in ("push", "workflow_dispatch")
+              or not isinstance(repository_id, int)
+              or head_repository_id != repository_id
+              or not isinstance(sha, str)
+              or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+          ):
+              sys.exit("The run is not a valid publication run")
+          print(sha)
+          ' "${workflow_id}"
+          )"
+          gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${REPAIR_RUN_ID}/jobs?filter=all&per_page=100" |
+            python3 -c '
+          import json
+          import sys
+
+          pages = json.load(sys.stdin)
+          sha = sys.argv[1]
+          if not any(
+              job.get("name") == "publish-pypi"
+              and job.get("status") == "completed"
+              and job.get("conclusion") == "success"
+              and job.get("head_sha") == sha
+              and any(
+                  step.get("name") == "Publish to PyPI"
+                  and step.get("conclusion") == "success"
+                  for step in job.get("steps", [])
+              )
+              for page in pages
+              for job in page.get("jobs", [])
+          ):
+              sys.exit("The run has no matching successful PyPI publication")
+          ' "${release_sha}"
+          printf 'sha=%s\n' "${release_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout the published commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.publication.outputs.sha }}
+
+      - name: Read the published version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          printf 'version=%s\n' "${version}" >> "${GITHUB_OUTPUT}"
+
+  repair-image:
+    needs: prepare-image-repair
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/api-image.yml
+    with:
+      source_sha: ${{ needs.prepare-image-repair.outputs.sha }}
+      release_version: ${{ needs.prepare-image-repair.outputs.version }}
+
   github-release:
     needs: [check-version, publish-pypi]
     if: needs.check-version.outputs.tag_exists == 'false'
@@ -129,9 +264,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check-version.outputs.tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          gh release create "${TAG}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "${TAG}" \
-            --generate-notes
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            gh release create "${TAG}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --notes "$RELEASE_NOTES"
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi

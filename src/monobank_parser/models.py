@@ -135,6 +135,13 @@ class Statement:
         """Verify running balances in chronological order and anchor them to summary totals."""
         if not self.transactions:
             return True
+        if len(self.transactions) >= _MIN_PAIR_LENGTH and (
+            self.transactions[0].operation_at.astimezone(dt.UTC)
+            == self.transactions[-1].operation_at.astimezone(dt.UTC)
+        ):
+            return self._check_chronological_balances(
+                tuple(reversed(self.transactions))
+            ) or self._check_chronological_balances(self.transactions)
         if is_oldest_first(self.transactions):
             return self._check_chronological_balances(self.transactions)
         return self._check_chronological_balances(tuple(reversed(self.transactions)))
