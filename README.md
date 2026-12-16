@@ -85,7 +85,7 @@ transactions = parse_file("statement.xls")
 ## HTTP API
 
 The optional HTTP API is not part of the PyPI package.
-It serves both Monobank and Kredobank statement parsing in one process.
+It serves Monobank statement parsing.
 Start it from the repository:
 
 ```bash
@@ -96,13 +96,12 @@ Or run the container image with a read-only root filesystem:
 
 ```bash
 docker run --rm --read-only --tmpfs /tmp:size=64m -p 127.0.0.1:8000:8000 \
-  ghcr.io/vlshe/statement-parser-api:0.1.0
+  ghcr.io/vlshe/monobank-parser-api:0.1.0
 ```
 
 Endpoints:
 - `GET /healthz`: returns `{"status":"ok"}`.
 - `POST /v1/monobank/parse?format=pdf|xls|xlsx|csv`: parses a raw Monobank statement body (max 10 MiB).
-- `POST /v1/kredobank/parse?format=pdf|xlsx`: parses a raw Kredobank statement body (max 10 MiB).
 
 ```bash
 curl --fail-with-body -H 'Content-Type: application/octet-stream' \

@@ -46,7 +46,6 @@ monobank-parser = "monobank_parser.cli:main"
 api = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.34.0",
-    "kredobank-parser>=0.2.0",
 ]
 dev = [
     "httpx>=0.28.0",

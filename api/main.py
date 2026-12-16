@@ -1,4 +1,4 @@
-"""Serve Monobank and Kredobank statement parsers over HTTP."""
+"""Serve the Monobank statement parser over HTTP."""
 
 from collections.abc import Callable
 from http import HTTPStatus
@@ -9,17 +9,15 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from api.errors import StatementError
-from api.kredobank import parse_kredobank
 from api.monobank import parse_monobank
 from monobank_parser import is_pdf_bytes
 
 MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 PARSE_TIMEOUT_SECONDS = 60.0
-KREDOBANK_MAGIC = {"xlsx": b"PK", "pdf": b"%PDF"}
 MONOBANK_FORMATS = frozenset({"pdf", "xls", "xlsx", "csv"})
 
 app = FastAPI()
-# Bound both upload buffering and concurrent parser execution to protect the 512 MiB pod limit.
+# Bound upload buffering and concurrent parser execution to protect the 512 MiB pod limit.
 parse_limiter = CapacityLimiter(1)
 
 
@@ -129,22 +127,4 @@ async def parse_monobank_route(
         file_format,
         is_valid_magic=_valid_monobank_magic,
         parser_fn=parse_monobank,
-    )
-
-
-@app.post("/v1/kredobank/parse")
-async def parse_kredobank_route(
-    request: Request, file_format: Annotated[str, Query(alias="format")] = ""
-) -> JSONResponse:
-    """Parse a raw Kredobank PDF or XLSX request body."""
-    magic = KREDOBANK_MAGIC.get(file_format)
-    if magic is None:
-        return JSONResponse(
-            {"error": "unsupported_format"}, status_code=HTTPStatus.UNPROCESSABLE_ENTITY
-        )
-    return await _handle_parse_request(
-        request,
-        file_format,
-        is_valid_magic=lambda body, _fmt: body.startswith(magic),
-        parser_fn=parse_kredobank,
     )

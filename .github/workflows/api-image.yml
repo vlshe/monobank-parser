@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/statement-parser-api"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/monobank-parser-api"
           tag_list="${image}:sha-${GITHUB_SHA}"
 
           if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
