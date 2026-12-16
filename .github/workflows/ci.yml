@@ -74,4 +74,42 @@ jobs:
         run: make check-api
 
       - name: Build container image (no push)
-        run: docker build --tag statement-parser-api:ci .
+        run: docker build --tag monobank-parser-api:ci .
+
+      - name: Smoke test container image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sample_csv=$(mktemp)
+          trap 'rm -f "${sample_csv}"; docker stop sp-smoke >/dev/null 2>&1 || true' EXIT
+
+          docker run -d --rm --name sp-smoke --read-only --tmpfs /tmp:size=64m \
+            -p 127.0.0.1:8000:8000 monobank-parser-api:ci
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" -ne 1 ]]; then
+            echo "Container did not become ready on /healthz." >&2
+            docker logs sp-smoke >&2 || true
+            exit 1
+          fi
+
+          cat <<'EOF' > "${sample_csv}"
+          "Дата i час операції","Деталі операції",MCC,"Сума в валюті картки (UAH)","Сума в валюті операції",Валюта,Курс,"Сума комісій (UAH)","Сума кешбеку (UAH)","Залишок після операції"
+          "14.12.2026 09:47:37",DEMO RIDE,4121,-92.0,-92.0,UAH,—,—,0.69,14908.00
+          EOF
+
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/octet-stream' \
+            --data-binary "@${sample_csv}" \
+            'http://127.0.0.1:8000/v1/monobank/parse?format=csv')
+          if [[ "${status}" != "200" ]]; then
+            echo "Smoke parse request returned HTTP ${status}." >&2
+            exit 1
+          fi

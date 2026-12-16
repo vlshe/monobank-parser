@@ -33,9 +33,9 @@ The parser supports CMS/PKCS#7 signed Monobank PDF statements and OOXML workbook
 
 Options:
 - `-f`, `--format {json,csv}`: output format (default: `json`).
-- `-c`, `--currency {UAH,USD,EUR,PLN}`: override the account currency. The default comes from the statement header, or uses `UAH`.
+- `-c`, `--currency {UAH,USD,EUR,PLN}`: override the account currency. The override must match a currency the statement declares. A conflicting override is an error. The default comes from the statement header, or uses `UAH`.
 - `-o`, `--output FILE`: write UTF-8 output to `FILE`. The CLI creates parent directories as necessary. The default is `stdout`.
-- `--verify`: check transaction totals, running balances, and the balance equation (`opening + income - expenses == closing`) against the statement summary. A mismatch returns exit code `1`.
+- `--verify`: check transaction totals, running balances, and the balance equation (`opening + income - expenses == closing`) against the statement summary. A statement without balance evidence fails verification. A mismatch returns exit code `1`.
 
 ### Output Schema
 
@@ -99,6 +99,9 @@ docker run --rm --read-only --tmpfs /tmp:size=64m -p 127.0.0.1:8000:8000 \
   ghcr.io/vlshe/monobank-parser-api:0.1.0
 ```
 
+Parsing runs in a worker process that writes to a temporary directory under `/tmp`.
+Keep `/tmp` writable when the root filesystem is read-only.
+
 Endpoints:
 - `GET /healthz`: returns `{"status":"ok"}`.
 - `POST /v1/monobank/parse?format=pdf|xls|xlsx|csv`: parses a raw Monobank statement body (max 10 MiB).
@@ -107,6 +110,17 @@ Endpoints:
 curl --fail-with-body -H 'Content-Type: application/octet-stream' \
   --data-binary @statement.xls 'http://127.0.0.1:8000/v1/monobank/parse?format=xls'
 ```
+
+The API rejects an upload body that does not arrive within 30 seconds with
+`408 {"error": "request_timeout"}`.
+Parsing has a 60-second deadline.
+When parsing exceeds this deadline, the API kills the worker process and returns
+`504 {"error": "parse_timeout"}`.
+When the worker process fails or returns invalid output, the API returns
+`500 {"error": "internal_error"}`.
+A CSV statement without row balances has no balance evidence and returns
+`422 {"error": "unbalanced_statement"}` instead of `200`.
+Clients that treat HTTP 422 as a failure mark these files as failed.
 
 The API does not provide authentication.
 Restrict access to trusted clients.

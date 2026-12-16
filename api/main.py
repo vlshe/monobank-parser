@@ -1,22 +1,37 @@
 """Serve the Monobank statement parser over HTTP."""
 
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import signal
+import sys
 from collections.abc import Callable
 from http import HTTPStatus
-from typing import Annotated
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated, NoReturn
 
-from anyio import CapacityLimiter, fail_after, to_thread
+from anyio import CapacityLimiter, fail_after
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from api.errors import StatementError
-from api.monobank import parse_monobank
-from monobank_parser import is_pdf_bytes
 
 MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 PARSE_TIMEOUT_SECONDS = 60.0
+BODY_READ_TIMEOUT_SECONDS = 30.0
+WORKER_KILL_GRACE_SECONDS = 2.0
+DRAIN_CHUNK_BYTES = 64 * 1024
+PDF_MAGIC = b"%PDF-"
+CMS_PREFIX = b"\x30"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MONOBANK_FORMATS = frozenset({"pdf", "xls", "xlsx", "csv"})
 
+logger = logging.getLogger(__name__)
 app = FastAPI()
+_cleanup_tasks: set[asyncio.Task[None]] = set()
 # Bound upload buffering and concurrent parser execution to protect the 512 MiB pod limit.
 parse_limiter = CapacityLimiter(1)
 
@@ -47,7 +62,7 @@ def _valid_monobank_magic(body: bytearray, file_format: str) -> bool:
     if not body:
         return False
     if file_format == "pdf":
-        return is_pdf_bytes(body)
+        return body.startswith((PDF_MAGIC, CMS_PREFIX))
     if file_format in {"xls", "xlsx"}:
         return body.startswith(b"PK")
     if file_format == "csv":
@@ -70,6 +85,16 @@ def _payload_too_large_response() -> JSONResponse:
     )
 
 
+def _request_timeout_response() -> JSONResponse:
+    """Build a 408 JSON response when the upload body is not received in time."""
+    return JSONResponse({"error": "request_timeout"}, status_code=HTTPStatus.REQUEST_TIMEOUT)
+
+
+def _internal_error_response() -> JSONResponse:
+    """Build a generic 500 JSON response without diagnostics."""
+    return JSONResponse({"error": "internal_error"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
 def _timeout_response() -> JSONResponse:
     """Build a 504 JSON response when statement parsing exceeds the timeout."""
     return JSONResponse({"error": "parse_timeout"}, status_code=HTTPStatus.GATEWAY_TIMEOUT)
@@ -81,36 +106,185 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+class _Slot:
+    """Hold one parse limiter token that a cleanup task can take over."""
+
+    def __init__(self) -> None:
+        """Start without a token."""
+        self._held = False
+        self._detached = False
+
+    async def acquire(self) -> None:
+        """Take the limiter token."""
+        await parse_limiter.acquire_on_behalf_of(self)
+        self._held = True
+
+    def detach(self) -> None:
+        """Transfer the duty to release the token to the worker cleanup task."""
+        self._detached = True
+
+    def release(self) -> None:
+        """Release the token once."""
+        if self._held:
+            self._held = False
+            parse_limiter.release_on_behalf_of(self)
+
+    def release_unless_detached(self) -> None:
+        """Release the token unless a cleanup task owns it."""
+        if not self._detached:
+            self.release()
+
+
+async def _discard(stream: asyncio.StreamReader) -> None:
+    """Read and drop output until end of file."""
+    while await stream.read(DRAIN_CHUNK_BYTES):
+        pass
+
+
+async def _stop_worker(proc: asyncio.subprocess.Process) -> None:
+    """Drain output, terminate the worker, escalate to SIGKILL after the grace period, and reap."""
+    drain = asyncio.create_task(_discard(proc.stdout)) if proc.stdout is not None else None
+    if proc.stdin is not None:
+        proc.stdin.close()
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGTERM)
+        try:
+            await asyncio.wait_for(proc.wait(), WORKER_KILL_GRACE_SECONDS)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+    await proc.wait()
+    if drain is not None:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+
+
+async def _finish_worker(
+    proc: asyncio.subprocess.Process, tmp: TemporaryDirectory[str], slot: _Slot
+) -> None:
+    """Reap the worker, then delete its temp directory and release the limiter token."""
+    try:
+        await _stop_worker(proc)
+    finally:
+        tmp.cleanup()
+        slot.release()
+
+
+def _invalid_worker_output() -> NoReturn:
+    """Raise a generic error for output that is not a valid worker envelope."""
+    message = "Invalid worker output."
+    raise RuntimeError(message)
+
+
+def _decode_envelope(output: bytes) -> dict[str, object]:
+    """Return the parsed result or raise StatementError for a statement error envelope."""
+    try:
+        envelope = json.loads(output)
+    except ValueError:
+        _invalid_worker_output()
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("ok"), bool):
+        _invalid_worker_output()
+    if envelope["ok"]:
+        result = envelope.get("result")
+        if not isinstance(result, dict):
+            _invalid_worker_output()
+        return result
+    code, detail = envelope.get("code"), envelope.get("detail")
+    if not isinstance(code, str) or not (detail is None or isinstance(detail, str)):
+        _invalid_worker_output()
+    raise StatementError(code=code, detail=detail)
+
+
+async def _run_worker(
+    bank: str, file_format: str, body: bytearray, slot: _Slot
+) -> dict[str, object]:
+    """Parse the upload in a worker process that a shielded task always reaps and cleans up."""
+    tmp = TemporaryDirectory(prefix="parse-", ignore_cleanup_errors=True)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "api._worker",
+            bank,
+            file_format,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={**os.environ, "TMPDIR": tmp.name},
+            cwd=PROJECT_ROOT,
+        )
+    except BaseException:
+        tmp.cleanup()
+        raise
+    slot.detach()
+    output = b""
+    try:
+        with fail_after(PARSE_TIMEOUT_SECONDS):
+            output, _ = await proc.communicate(bytes(body))
+    finally:
+        cleanup = asyncio.create_task(_finish_worker(proc, tmp, slot))
+        _cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(_cleanup_tasks.discard)
+        await asyncio.shield(cleanup)
+    if proc.returncode != 0:
+        logger.warning("Worker failed with return code %s.", proc.returncode)
+        message = "Worker failed."
+        raise RuntimeError(message)
+    return _decode_envelope(output)
+
+
+async def _worker_response(
+    bank: str, file_format: str, body: bytearray, slot: _Slot
+) -> JSONResponse:
+    """Run the worker and map its outcome to a JSON response."""
+    try:
+        result = await _run_worker(bank, file_format, body, slot)
+    except TimeoutError:
+        return _timeout_response()
+    except StatementError as exc:
+        return _statement_error_response(exc)
+    except (RuntimeError, OSError):
+        return _internal_error_response()
+    return JSONResponse(result)
+
+
+async def _admit_and_read(request: Request) -> bytearray | JSONResponse:
+    """Read the bounded body under the body deadline or return the error response."""
+    try:
+        with fail_after(BODY_READ_TIMEOUT_SECONDS):
+            body = await _read_bounded_body(request)
+    except TimeoutError:
+        return _request_timeout_response()
+    if body is None:
+        return _payload_too_large_response()
+    return body
+
+
 async def _handle_parse_request(
     request: Request,
+    bank: str,
     file_format: str,
     *,
     is_valid_magic: Callable[[bytearray, str], bool],
-    parser_fn: Callable[[bytearray, str], dict[str, object]],
 ) -> JSONResponse:
-    """Apply admission limits, magic check, timeout, and error mapping for a parse route."""
+    """Apply admission limits, magic check, timeouts, worker isolation, and error mapping."""
     if _content_length_exceeds_limit(request):
         return _payload_too_large_response()
 
-    async with parse_limiter:
-        body = await _read_bounded_body(request)
-        if body is None:
-            return _payload_too_large_response()
+    slot = _Slot()
+    await slot.acquire()
+    try:
+        body = await _admit_and_read(request)
+        if isinstance(body, JSONResponse):
+            return body
         if not is_valid_magic(body, file_format):
             return JSONResponse(
                 {"error": "invalid_magic_bytes"}, status_code=HTTPStatus.UNPROCESSABLE_ENTITY
             )
-        try:
-            with fail_after(PARSE_TIMEOUT_SECONDS):
-                result = await to_thread.run_sync(
-                    parser_fn, body, file_format, abandon_on_cancel=True
-                )
-        except TimeoutError:
-            return _timeout_response()
-        except StatementError as exc:
-            return _statement_error_response(exc)
-
-    return JSONResponse(result)
+        return await _worker_response(bank, file_format, body, slot)
+    finally:
+        slot.release_unless_detached()
 
 
 @app.post("/v1/monobank/parse")
@@ -123,8 +297,5 @@ async def parse_monobank_route(
             {"error": "unsupported_format"}, status_code=HTTPStatus.UNPROCESSABLE_ENTITY
         )
     return await _handle_parse_request(
-        request,
-        file_format,
-        is_valid_magic=_valid_monobank_magic,
-        parser_fn=parse_monobank,
+        request, "monobank", file_format, is_valid_magic=_valid_monobank_magic
     )

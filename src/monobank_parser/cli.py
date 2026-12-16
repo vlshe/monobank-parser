@@ -98,7 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=str.upper,
         choices=("UAH", "USD", "EUR", "PLN"),
         default=None,
-        help="Override statement currency (default: auto-detected from header, fallback UAH).",
+        help=(
+            "Override the statement currency (default: auto-detected from header, "
+            "fallback UAH). The override must match a currency the statement declares. "
+            "A conflicting override is an error."
+        ),
     )
     parser.add_argument(
         "-o",
@@ -110,7 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify",
         action="store_true",
-        help="Verify parsed totals against statement balances and fail on mismatch.",
+        help=(
+            "Verify parsed totals against statement balances and fail on mismatch. "
+            "A statement without balance evidence fails verification."
+        ),
     )
     return parser
 
