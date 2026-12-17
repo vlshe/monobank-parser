@@ -1,5 +1,6 @@
 """Parse Monobank PDF account statements, including CMS-signed PDFs."""
 
+import inspect
 from dataclasses import replace
 from pathlib import Path
 
@@ -39,6 +40,21 @@ _TAG_SET = 0x31
 _TAG_CONTEXT_0 = 0xA0
 _MAX_BER_DEPTH = 32
 MAX_PDF_PAGES = 200
+
+
+def _supports_use_layout() -> bool:
+    """Return whether the installed PyMuPDF Page.find_tables accepts use_layout."""
+    table_module = getattr(pymupdf, "table", None)
+    find_tables = getattr(table_module, "find_tables", None)
+    if not callable(find_tables):
+        return False
+    try:
+        return "use_layout" in inspect.signature(find_tables).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_FIND_TABLES_SUPPORTS_USE_LAYOUT = _supports_use_layout()
 
 
 def is_pdf_bytes(raw: bytes | bytearray) -> bool:
@@ -229,7 +245,12 @@ def _extract_pdf_payload(raw: bytes) -> tuple[list[str], list[list[object]]]:
         if isinstance(first_page_text, str):
             header_lines = first_page_text.splitlines()
         for page_idx in range(page_count):
-            finder = doc[page_idx].find_tables()
+            page = doc[page_idx]
+            finder = (
+                page.find_tables(use_layout=False)
+                if _FIND_TABLES_SUPPORTS_USE_LAYOUT
+                else page.find_tables()
+            )
             for table in finder.tables:
                 extracted = table.extract()
                 if not extracted or max(len(row) for row in extracted) < EXPECTED_COLUMNS:

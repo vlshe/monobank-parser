@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, NoReturn
 
-from anyio import CapacityLimiter, fail_after
+from anyio import CancelScope, CapacityLimiter, fail_after
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
@@ -24,6 +24,9 @@ PARSE_TIMEOUT_SECONDS = 60.0
 BODY_READ_TIMEOUT_SECONDS = 30.0
 WORKER_KILL_GRACE_SECONDS = 2.0
 DRAIN_CHUNK_BYTES = 64 * 1024
+IO_CHUNK_BYTES = 64 * 1024
+MAX_WORKER_OUTPUT_BYTES = 8 * 1024 * 1024
+WORKER_OUTPUT_TOO_LARGE_EXIT_CODE = 3
 PDF_MAGIC = b"%PDF-"
 CMS_PREFIX = b"\x30"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -196,6 +199,72 @@ def _decode_envelope(output: bytes) -> dict[str, object]:
     raise StatementError(code=code, detail=detail)
 
 
+def _output_too_large() -> NoReturn:
+    """Raise the statement error for a worker envelope that exceeds the output cap."""
+    raise StatementError(code="output_too_large")
+
+
+async def _feed_stdin(stdin: asyncio.StreamWriter, body: bytearray) -> None:
+    """Write the upload to the worker in chunks and close its stdin."""
+    view = memoryview(body)
+    try:
+        for start in range(0, len(view), IO_CHUNK_BYTES):
+            stdin.write(view[start : start + IO_CHUNK_BYTES])
+            await stdin.drain()
+        stdin.close()
+    except (BrokenPipeError, ConnectionResetError):
+        return
+    finally:
+        view.release()
+
+
+async def _read_stdout(stdout: asyncio.StreamReader) -> bytes | None:
+    """Read worker output in chunks; return None as soon as it exceeds the output cap."""
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await stdout.read(IO_CHUNK_BYTES):
+        total += len(chunk)
+        if total > MAX_WORKER_OUTPUT_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _cancel_and_wait(tasks: list[asyncio.Task[object]]) -> None:
+    """Cancel the tasks and wait until all have finished, even across repeated cancellation."""
+    for task in tasks:
+        task.cancel()
+    cancelled = False
+    pending = set(tasks)
+    while pending:
+        try:
+            _, pending = await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _communicate(proc: asyncio.subprocess.Process, body: bytearray) -> bytes:
+    """Feed stdin and read bounded stdout concurrently, then wait for the worker to exit."""
+    if proc.stdin is None or proc.stdout is None:
+        _invalid_worker_output()
+    writer = asyncio.create_task(_feed_stdin(proc.stdin, body))
+    reader = asyncio.create_task(_read_stdout(proc.stdout))
+    try:
+        output = await reader
+        if output is None:
+            _output_too_large()
+        await proc.wait()
+    finally:
+        with CancelScope(shield=True):
+            await _cancel_and_wait([writer, reader])
+    return output
+
+
 async def _run_worker(
     bank: str, file_format: str, body: bytearray, slot: _Slot
 ) -> dict[str, object]:
@@ -221,12 +290,14 @@ async def _run_worker(
     output = b""
     try:
         with fail_after(PARSE_TIMEOUT_SECONDS):
-            output, _ = await proc.communicate(bytes(body))
+            output = await _communicate(proc, body)
     finally:
         cleanup = asyncio.create_task(_finish_worker(proc, tmp, slot))
         _cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(_cleanup_tasks.discard)
         await asyncio.shield(cleanup)
+    if proc.returncode == WORKER_OUTPUT_TOO_LARGE_EXIT_CODE:
+        _output_too_large()
     if proc.returncode != 0:
         logger.warning("Worker failed with return code %s.", proc.returncode)
         message = "Worker failed."

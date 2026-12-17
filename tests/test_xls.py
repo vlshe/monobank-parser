@@ -101,6 +101,21 @@ def test_parse_xls_file_with_xls_suffix_and_float_mcc(tmp_path: Path) -> None:
     assert statement.summary.debt == 0
 
 
+def test_xls_reconciles_same_second_rows_in_source_order() -> None:
+    """Validate tied workbook rows without changing their output order."""
+    body = _build_monobank_xls(
+        closing_balance="1 430.00 UAH",
+        first_row=["14.12.2026 12:00:00", "NEW", 5411, -10, -10, "UAH", "—", "—", "—", 1430],
+        extra_rows=[
+            ["14.12.2026 11:00:00", "FIRST", 5411, -30, -30, "UAH", "—", "—", "—", 1470],
+            ["14.12.2026 11:00:00", "SECOND", 5411, -30, -30, "UAH", "—", "—", "—", 1440],
+        ],
+    )
+    statement = parse_statement_xls_bytes(body)
+    assert statement.is_balanced()
+    assert [tx.details for tx in statement.transactions[:3]] == ["NEW", "FIRST", "SECOND"]
+
+
 def test_parse_xls_detects_unbalanced_closing_balance() -> None:
     """Report unbalanced when the header closing balance disagrees with transactions."""
     statement = parse_statement_xls_bytes(_build_monobank_xls(closing_balance="9 999.00 UAH"))

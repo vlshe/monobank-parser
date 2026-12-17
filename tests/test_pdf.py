@@ -2,6 +2,7 @@
 
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pymupdf
 import pytest
@@ -13,6 +14,9 @@ from monobank_parser import (
     parse_statement_pdf_bytes,
 )
 from monobank_parser.pdf import MAX_PDF_PAGES, extract_cms_pdf_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 SYNTHETIC_IBAN = "UA" + "0" * 27
 
@@ -364,3 +368,25 @@ def test_parse_pdf_currency_override_match_keeps_summary_consistent() -> None:
     assert statement.summary is not None
     assert statement.summary.currency == "UAH"
     assert all(tx.currency == "UAH" for tx in statement.transactions)
+
+
+def test_parse_pdf_disables_layout_analyzer_for_table_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use pure line-based table detection instead of PyMuPDF's ONNX layout analyzer."""
+    pdf_bytes = _build_multipage_pdf()
+    recorded_kwargs: list[dict[str, object]] = []
+    real_find_tables: Callable[..., object] = pymupdf.Page.find_tables
+
+    def spy_find_tables(self: pymupdf.Page, *args: object, **kwargs: object) -> object:
+        recorded_kwargs.append(dict(kwargs))
+        return real_find_tables(self, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", spy_find_tables)
+
+    statement = parse_statement_pdf_bytes(pdf_bytes)
+
+    assert len(statement.transactions) == 2
+    assert statement.is_balanced()
+    assert len(recorded_kwargs) == 2
+    assert all(kwargs.get("use_layout") is False for kwargs in recorded_kwargs)

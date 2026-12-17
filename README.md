@@ -118,6 +118,13 @@ When parsing exceeds this deadline, the API kills the worker process and returns
 `504 {"error": "parse_timeout"}`.
 When the worker process fails or returns invalid output, the API returns
 `500 {"error": "internal_error"}`.
+The worker limits its JSON output to 8 MiB, including the envelope.
+When the output exceeds this cap, the API returns `422 {"error": "output_too_large"}`.
+On Linux, the worker also limits its virtual address space to 4 GiB with `RLIMIT_AS`.
+This limit applies to virtual memory, not to resident memory.
+The pod memory limit is shared by the API and the worker, and the 4 GiB limit does not guarantee that
+the pod stays under it.
+On other platforms, or if the limit setup fails, the worker fails and the API returns `500`.
 A CSV statement without row balances has no balance evidence and returns
 `422 {"error": "unbalanced_statement"}` instead of `200`.
 Clients that treat HTTP 422 as a failure mark these files as failed.
