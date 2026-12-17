@@ -208,7 +208,6 @@ def test_monobank_deterministic_external_id_suffix_and_missing_balance(
         closing_balance=10000,
     )
     statement = Mock(spec=Statement, summary=summary, transactions=(tx_dup, tx_dup, tx_same_bal))
-    statement.is_balanced.return_value = True
     monkeypatch.setattr(monobank_api, "parse_statement_xls_bytes", lambda _raw: statement)
 
     result = parse_monobank(bytearray(b"PK"), "xls")
@@ -273,14 +272,16 @@ async def test_monobank_accepts_csv_with_same_second_rows(client: AsyncClient) -
     ]
 
 
-async def test_monobank_rejects_unbalanced_statement(client: AsyncClient) -> None:
-    """Reject statements whose header balances do not reconcile."""
+async def test_monobank_accepts_statement_with_balance_jump(client: AsyncClient) -> None:
+    """Accept statements whose header balances jump (for example, credit limit changes)."""
     body = _build_monobank_xls(closing_balance="9 999.00 UAH")
 
     response = await client.post(f"{MONOBANK_URL}?format=xls", content=body)
 
-    assert response.status_code == 422
-    assert response.json() == {"error": "unbalanced_statement"}
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["summary"]["closing_balance"] == 999900
+    assert len(payload["transactions"]) == 2
 
 
 @pytest.mark.parametrize(

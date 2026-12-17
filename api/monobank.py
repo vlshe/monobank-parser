@@ -75,8 +75,6 @@ def parse_monobank(body: bytearray, file_format: str) -> dict[str, object]:
     summary = statement.summary
     if summary is None:
         raise StatementError(code="missing_summary")
-    if not statement.is_balanced():
-        raise StatementError(code="unbalanced_statement")
 
     transactions = []
     skipped_zero_amount = 0

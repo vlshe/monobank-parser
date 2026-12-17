@@ -125,9 +125,9 @@ This limit applies to virtual memory, not to resident memory.
 The pod memory limit is shared by the API and the worker, and the 4 GiB limit does not guarantee that
 the pod stays under it.
 On other platforms, or if the limit setup fails, the worker fails and the API returns `500`.
-A CSV statement without row balances has no balance evidence and returns
-`422 {"error": "unbalanced_statement"}` instead of `200`.
-Clients that treat HTTP 422 as a failure mark these files as failed.
+The API does not reject statements when reported balances jump (for example,
+credit limit changes on credit cards). Use `--verify` in the CLI to run strict
+balance verification.
 
 The API does not provide authentication.
 Restrict access to trusted clients.
