@@ -1,6 +1,8 @@
 """Parse Monobank CSV account statements."""
 
 import csv
+import datetime as dt
+import itertools
 from io import StringIO
 from pathlib import Path
 
@@ -17,6 +19,8 @@ from monobank_parser.models import (
     Statement,
     StatementSummary,
     Transaction,
+    _consecutive_balances_match,
+    _reorder_tied_balances,
     is_oldest_first,
 )
 
@@ -31,12 +35,11 @@ def _build_csv_summary(
         return None
     period_start = min(tx.date for tx in transactions)
     period_end = max(tx.date for tx in transactions)
-    if is_oldest_first(transactions):
-        oldest = transactions[0]
-        newest = transactions[-1]
-    else:
-        newest = transactions[0]
-        oldest = transactions[-1]
+    ordered = transactions if is_oldest_first(transactions) else tuple(reversed(transactions))
+    repaired = _reconciled_csv_order(ordered)
+    if repaired is not None:
+        ordered = repaired
+    oldest, newest = ordered[0], ordered[-1]
     closing_balance = newest.balance
     opening_balance = oldest.balance - oldest.amount if oldest.balance is not None else None
     return StatementSummary(
@@ -47,6 +50,30 @@ def _build_csv_summary(
         opening_balance=opening_balance,
         closing_balance=closing_balance,
     )
+
+
+def _reconciled_csv_order(transactions: tuple[Transaction, ...]) -> tuple[Transaction, ...] | None:
+    if len(transactions) <= 1 or any(tx.balance is None for tx in transactions):
+        return None
+    timestamps = [tx.operation_at.astimezone(dt.UTC) for tx in transactions]
+    if any(left > right for left, right in itertools.pairwise(timestamps)):
+        return None
+    groups = [
+        list(group)
+        for _, group in itertools.groupby(
+            transactions, key=lambda tx: tx.operation_at.astimezone(dt.UTC)
+        )
+    ]
+    if all(len(group) == 1 for group in (groups[0], groups[-1])):
+        return None
+    if any(
+        len(group) > 1 and sum(tx.amount for tx in group) == 0 for group in (groups[0], groups[-1])
+    ):
+        return None
+    ordered = _reorder_tied_balances(transactions, None)
+    if ordered is None or not _consecutive_balances_match(ordered, range(len(ordered))):
+        return None
+    return ordered
 
 
 def parse_statement_csv_text(text: str, *, currency: Currency | None = None) -> Statement:

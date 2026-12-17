@@ -252,6 +252,27 @@ async def test_monobank_rejects_unsupported_format(
     assert response.json() == {"error": "unsupported_format"}
 
 
+async def test_monobank_accepts_csv_with_same_second_rows(client: AsyncClient) -> None:
+    """Accept and preserve the source order of tied CSV rows."""
+    text = (
+        '"Дата i час операції","Деталі операції",MCC,"Сума в валюті картки (UAH)",'
+        '"Сума в валюті операції",Валюта,Курс,"Сума комісій (UAH)",'
+        '"Сума кешбеку (UAH)","Залишок після операції"\n'
+        '"14.12.2026 12:00:00",NEW,5411,-1,-1,UAH,—,—,—,93\n'
+        '"14.12.2026 11:00:00",FIRST,5411,-3,-3,UAH,—,—,—,96\n'
+        '"14.12.2026 11:00:00",SECOND,5411,-2,-2,UAH,—,—,—,94\n'
+        '"14.12.2026 10:00:00",OLD,5411,-1,-1,UAH,—,—,—,99\n'
+    )
+    response = await client.post(f"{MONOBANK_URL}?format=csv", content=text.encode())
+    assert response.status_code == 200
+    assert [tx["description"] for tx in response.json()["transactions"]] == [
+        "NEW",
+        "FIRST",
+        "SECOND",
+        "OLD",
+    ]
+
+
 async def test_monobank_rejects_unbalanced_statement(client: AsyncClient) -> None:
     """Reject statements whose header balances do not reconcile."""
     body = _build_monobank_xls(closing_balance="9 999.00 UAH")
@@ -492,7 +513,9 @@ async def test_parse_timeout_returns_504_and_kills_child(
     monkeypatch.setattr(api_main, "WORKER_KILL_GRACE_SECONDS", 0.3)
     log = _substitute_worker(monkeypatch, script)
 
-    response = await client.post(f"{MONOBANK_URL}?format=xls", content=b"PK")
+    response = await asyncio.wait_for(
+        client.post(f"{MONOBANK_URL}?format=xls", content=b"PK"), timeout=5
+    )
 
     assert response.status_code == 504
     assert response.json() == {"error": "parse_timeout"}
@@ -540,7 +563,7 @@ async def test_cancelled_request_reaps_child_and_cleans_up(
 @pytest.mark.parametrize(
     "script",
     [
-        "import sys; sys.exit(3)",
+        "import sys; sys.exit(4)",
         "print('not json')",
         "print('[1]')",
         "print('{}')",
@@ -560,6 +583,19 @@ async def test_worker_crash_or_invalid_envelope_returns_generic_500(
 
     assert response.status_code == 500
     assert response.json() == {"error": "internal_error"}
+    _assert_clean(log)
+
+
+async def test_worker_output_limit_exit_returns_422(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Map the worker output limit exit code to its statement error."""
+    log = _substitute_worker(monkeypatch, "import sys; sys.exit(3)")
+    response = await asyncio.wait_for(
+        client.post(f"{MONOBANK_URL}?format=xls", content=b"PK"), timeout=5
+    )
+    assert response.status_code == 422
+    assert response.json() == {"error": "output_too_large"}
     _assert_clean(log)
 
 

@@ -1,6 +1,7 @@
 """Test statement domain models, ordering rules, and balance verification."""
 
 import datetime as dt
+import sys
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -135,6 +136,119 @@ def test_statement_is_balanced_repeated_dst_hour_newest_first() -> None:
 
     assert valid_statement.is_balanced()
     assert not broken_statement.is_balanced()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_statement_reconciles_mixed_order_within_timestamp(*, reverse: bool) -> None:
+    """Reconcile tied rows regardless of their source order."""
+    earlier = dt.datetime(2026, 12, 1, 10, tzinfo=KYIV_TZ)
+    tied = dt.datetime(2026, 12, 1, 11, tzinfo=KYIV_TZ)
+    later = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    transactions = (
+        _make_tx(earlier, -10, 990),
+        _make_tx(tied, -30, 960),
+        _make_tx(tied, -20, 940),
+        _make_tx(later, -10, 930),
+    )
+    statement = Statement(
+        transactions=tuple(reversed(transactions)) if reverse else transactions,
+        summary=_make_summary(opening_balance=1000, closing_balance=930),
+    )
+    scrambled = (
+        statement.transactions[0],
+        statement.transactions[2],
+        statement.transactions[1],
+        statement.transactions[3],
+    )
+    assert Statement(transactions=scrambled, summary=statement.summary).is_balanced()
+
+
+def test_statement_rejects_timestamp_inversion_during_tie_repair() -> None:
+    """Reject a balance path that requires nonchronological timestamps."""
+    first = dt.datetime(2026, 12, 1, 10, tzinfo=KYIV_TZ)
+    middle = dt.datetime(2026, 12, 1, 11, tzinfo=KYIV_TZ)
+    last = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    statement = Statement(
+        transactions=(
+            _make_tx(first, -10, 90),
+            _make_tx(last, -10, 70),
+            _make_tx(last, -10, 80),
+            _make_tx(middle, -10, 60),
+        ),
+        summary=_make_summary(opening_balance=100, closing_balance=60),
+    )
+    assert not statement.is_balanced()
+
+
+def test_statement_reconciles_tied_cycle_using_next_balance() -> None:
+    """Use the next known balance to constrain an unanchored cycle."""
+    tied = dt.datetime(2026, 12, 1, 10, tzinfo=KYIV_TZ)
+    later = dt.datetime(2026, 12, 1, 11, tzinfo=KYIV_TZ)
+    statement = Statement(
+        transactions=(
+            _make_tx(tied, 10, 100),
+            _make_tx(tied, -10, 90),
+            _make_tx(later, -5, 95),
+        ),
+        summary=_make_summary(),
+    )
+    assert statement.is_balanced()
+
+
+def test_statement_reconciles_tied_group_with_missing_balance() -> None:
+    """Place an unrecorded balance between matching known balances."""
+    ts = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    statement = Statement(
+        transactions=(
+            _make_tx(ts, -10, 90),
+            _make_tx(ts, -10, 70),
+            _make_tx(ts, -10, None),
+        ),
+        summary=_make_summary(opening_balance=100, closing_balance=70),
+    )
+    assert statement.is_balanced()
+
+
+def test_statement_reconciles_large_tied_group() -> None:
+    """Reconcile a large group without permutation search."""
+    earlier = dt.datetime(2026, 12, 1, 10, tzinfo=KYIV_TZ)
+    tied = dt.datetime(2026, 12, 1, 11, tzinfo=KYIV_TZ)
+    later = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    group = tuple(_make_tx(tied, -1, 999 - i) for i in range(1000))
+    statement = Statement(
+        transactions=(_make_tx(earlier, 0, 1000), *reversed(group), _make_tx(later, 0, 0)),
+        summary=_make_summary(opening_balance=1000, closing_balance=0),
+    )
+    assert statement.is_balanced()
+
+
+def test_statement_reconciles_tied_balances_with_colliding_hashes() -> None:
+    """Reconcile large integer balances without relying on integer hashes."""
+    earlier = dt.datetime(2026, 12, 1, 10, tzinfo=KYIV_TZ)
+    tied = dt.datetime(2026, 12, 1, 11, tzinfo=KYIV_TZ)
+    later = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    step = sys.hash_info.modulus
+    opening = 256 * step
+    group = tuple(_make_tx(tied, -step, opening - (i + 1) * step) for i in range(256))
+    statement = Statement(
+        transactions=(_make_tx(earlier, 0, opening), *reversed(group), _make_tx(later, 0, 0)),
+        summary=_make_summary(opening_balance=opening, closing_balance=0),
+    )
+    assert statement.is_balanced()
+
+
+def test_statement_rejects_disconnected_tied_balance_paths() -> None:
+    """Reject tied rows that cannot form one balance path."""
+    ts = dt.datetime(2026, 12, 1, 12, tzinfo=KYIV_TZ)
+    statement = Statement(
+        transactions=(
+            _make_tx(ts, -10, 90),
+            _make_tx(ts, -10, 80),
+            _make_tx(ts, 0, 50),
+        ),
+        summary=_make_summary(opening_balance=100, closing_balance=80),
+    )
+    assert not statement.is_balanced()
 
 
 def test_statement_is_balanced_timestamp_ties() -> None:

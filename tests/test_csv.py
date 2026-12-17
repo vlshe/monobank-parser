@@ -64,6 +64,36 @@ def test_parse_csv_text_extracts_transactions_and_summary() -> None:
     assert commission_row.commission == 2000
 
 
+def test_csv_reconciles_same_second_rows_in_source_order() -> None:
+    """Validate tied CSV rows without changing their output order."""
+    text = (
+        CSV_HEADER
+        + '"14.12.2026 12:00:00",NEW,5411,-1,-1,UAH,—,—,—,93\n'
+        + '"14.12.2026 11:00:00",FIRST,5411,-3,-3,UAH,—,—,—,96\n'
+        + '"14.12.2026 11:00:00",SECOND,5411,-2,-2,UAH,—,—,—,94\n'
+        + '"14.12.2026 10:00:00",OLD,5411,-1,-1,UAH,—,—,—,99\n'
+    )
+    statement = parse_statement_csv_text(text)
+    assert statement.is_balanced()
+    assert [tx.details for tx in statement.transactions] == ["NEW", "FIRST", "SECOND", "OLD"]
+
+
+def test_csv_derives_balances_from_tied_endpoint_group() -> None:
+    """Derive endpoints from a proven balance path when all timestamps match."""
+    text = (
+        CSV_HEADER
+        + '"14.12.2026 11:00:00",FIRST,5411,-1,-1,UAH,—,—,—,9\n'
+        + '"14.12.2026 11:00:00",THIRD,5411,-1,-1,UAH,—,—,—,7\n'
+        + '"14.12.2026 11:00:00",SECOND,5411,-1,-1,UAH,—,—,—,8\n'
+    )
+    statement = parse_statement_csv_text(text)
+    assert statement.summary is not None
+    assert statement.summary.opening_balance == 1000
+    assert statement.summary.closing_balance == 700
+    assert statement.is_balanced()
+    assert [tx.details for tx in statement.transactions] == ["FIRST", "THIRD", "SECOND"]
+
+
 def test_parse_csv_file_with_bom(tmp_path: Path) -> None:
     """Handle UTF-8 BOM when reading a CSV statement file."""
     csv_path = tmp_path / "statement.csv"
